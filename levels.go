@@ -198,7 +198,7 @@ var Levels = []Level{
 		ParEchoes: 7,
 		Enemies: []EnemySpec{
 			{X: 7, Y: 3, Speed: 2.0, HearDist: 6.0},
-			{X: 11, Y: 7, Speed: 2.15, HearDist: 6.2},
+			{X: 10, Y: 7, Speed: 2.15, HearDist: 6.2},
 			{X: 7, Y: 11, Speed: 2.0, HearDist: 6.0},
 		},
 		Grid: [15][15]int{

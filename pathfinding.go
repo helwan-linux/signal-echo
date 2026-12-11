@@ -75,7 +75,8 @@ func findNextGridStep(grid *[gridSize][gridSize]int, startR, startC, goalR, goal
 		}
 		for _, d := range dirs {
 			nr, nc := curr.r+d[0], curr.c+d[1]
-			if !visited[nr][nc] && isPassable(grid, nr, nc, hasKey) {
+			// isPassable checks the bounds, so it must run before indexing visited.
+			if isPassable(grid, nr, nc, hasKey) && !visited[nr][nc] {
 				visited[nr][nc] = true
 				parentR[nr][nc] = curr.r
 				parentC[nr][nc] = curr.c

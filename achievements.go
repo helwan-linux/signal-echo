@@ -18,6 +18,7 @@ type achievementSaveData struct {
 	TotalEscapes     int             `json:"total_escapes"`
 	TotalDecoys      int             `json:"total_decoys"`
 	UnlockedIDs      map[string]bool `json:"unlocked_ids"`
+	LevelStars       []int           `json:"level_stars,omitempty"`
 }
 
 type AchievementManager struct {
@@ -25,6 +26,7 @@ type AchievementManager struct {
 	MaxUnlockedLevel int
 	TotalEscapes     int
 	TotalDecoys      int
+	Stars            []int // best star rating (0-3) per level index
 	ActiveToast      *Achievement
 	toastTimer       int
 	savePath         string
@@ -39,6 +41,8 @@ func defaultAchievements() []Achievement {
 		{ID: "close_call", Title: "Close Call", Description: "Clear a level while an enemy is investigating."},
 		{ID: "master_deceiver", Title: "Master Deceiver", Description: "Use 5 decoys total across play."},
 		{ID: "campaign_clear", Title: "Campaign Clear", Description: "Reach beyond the final level."},
+		{ID: "star_collector", Title: "Star Collector", Description: "Earn 3 stars on any level."},
+		{ID: "constellation", Title: "Constellation", Description: "Collect 30 stars in total."},
 	}
 }
 
@@ -55,6 +59,7 @@ func resolveSavePath() string {
 func NewAchievementManager() *AchievementManager {
 	m := &AchievementManager{
 		Items:    defaultAchievements(),
+		Stars:    make([]int, len(Levels)),
 		savePath: resolveSavePath(),
 	}
 	m.load()
@@ -73,6 +78,11 @@ func (m *AchievementManager) load() {
 	m.MaxUnlockedLevel = data.MaxUnlockedLevel
 	m.TotalEscapes = data.TotalEscapes
 	m.TotalDecoys = data.TotalDecoys
+	for i := 0; i < len(m.Stars) && i < len(data.LevelStars); i++ {
+		if data.LevelStars[i] >= 0 && data.LevelStars[i] <= 3 {
+			m.Stars[i] = data.LevelStars[i]
+		}
+	}
 	for i := range m.Items {
 		if data.UnlockedIDs[m.Items[i].ID] {
 			m.Items[i].Unlocked = true
@@ -92,6 +102,7 @@ func (m *AchievementManager) save() {
 		TotalEscapes:     m.TotalEscapes,
 		TotalDecoys:      m.TotalDecoys,
 		UnlockedIDs:      unlocked,
+		LevelStars:       m.Stars,
 	}
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
@@ -141,7 +152,34 @@ func (m *AchievementManager) ResetAll() {
 	m.MaxUnlockedLevel = 0
 	m.TotalEscapes = 0
 	m.TotalDecoys = 0
+	m.Stars = make([]int, len(Levels))
 	m.ActiveToast = nil
 	m.toastTimer = 0
 	m.save()
+}
+
+// StarsFor returns the best star rating (0-3) earned on a level.
+func (m *AchievementManager) StarsFor(idx int) int {
+	if idx < 0 || idx >= len(m.Stars) {
+		return 0
+	}
+	return m.Stars[idx]
+}
+
+// SetStars records a rating and reports whether it beat the previous best.
+func (m *AchievementManager) SetStars(idx, stars int) bool {
+	if idx < 0 || idx >= len(m.Stars) || stars <= m.Stars[idx] {
+		return false
+	}
+	m.Stars[idx] = stars
+	m.save()
+	return true
+}
+
+func (m *AchievementManager) TotalStars() int {
+	total := 0
+	for _, s := range m.Stars {
+		total += s
+	}
+	return total
 }

@@ -2,8 +2,8 @@
 # Maintainer: Saeed Badreldin <helwanlinux@gmail.com>
 
 pkgname=signal-echo
-pkgver=1.0.0
-pkgrel=2
+pkgver=1.1.0
+pkgrel=1
 pkgdesc="2D acoustic stealth puzzle game"
 arch=('x86_64')
 url="https://github.com/helwan-linux/signal-echo"

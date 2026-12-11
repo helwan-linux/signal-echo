@@ -3,26 +3,26 @@ package main
 import (
 	"bytes"
 	_ "embed"
-	"fmt"
 	"image"
-	"image/color"
 	_ "image/png"
 	"log"
 	"math"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
-	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
 const (
-	appVersion = "v1.0.0"
+	appVersion = "v1.1.0"
 	gridSize   = 15
 	tileSize   = 44
 	hudHeight  = 76
 	screenW    = gridSize * tileSize
-	screenH    = gridSize*tileSize + hudHeight
+	worldH     = gridSize * tileSize
+	screenH    = worldH + hudHeight
+
+	// A hunter that could walk to you in fewer steps than this starts the heartbeat warning.
+	dangerRangeSteps = 7.0
 )
 
 //go:embed assets/icon.png
@@ -63,6 +63,12 @@ type Enemy struct {
 	Alpha, Speed, HearDist float64
 	StuckTicks             int
 	AlertTimer             int
+
+	// post and patrol (see ai.go)
+	HomeX, HomeY     float64
+	PatrolX, PatrolY float64
+	PatrolWait       int
+	Patrolling       bool
 }
 
 type Game struct {
@@ -71,6 +77,7 @@ type Game struct {
 	levelSelectIndex                   int
 	muted                              bool
 	showHints                          bool
+	shakeOn                            bool
 	levelIdx                           int
 	grid                               [gridSize][gridSize]int
 	wallAlpha                          [gridSize][gridSize]float64
@@ -88,15 +95,52 @@ type Game struct {
 	moveNoiseClock                     int
 	stepSoundClock                     int
 	resetConfirmTimer                  int
+
+	// presentation
+	ticks      int // global animation clock
+	levelTicks int // frames spent in the current level
+	particles  []Particle
+	shake      float64
+	danger     float64 // 0..1, how close the nearest hunter is
+	heartClock int
+	beat       float64 // 1 right after a heartbeat, fades to 0
+	trailClock int
+	canvas     *ebiten.Image
+	lastStars  int
+	newBest    bool
+	winTicks   int
 }
 
 func NewGame() *Game {
-	return &Game{
+	g := &Game{
 		sounds:       NewSoundBank(),
 		achievements: NewAchievementManager(),
 		screen:       ScreenMenu,
 		showHints:    true,
+		shakeOn:      true,
 	}
+	g.sounds.StartAmbient()
+	return g
+}
+
+func (g *Game) toggleMute() {
+	g.muted = !g.muted
+	if g.muted {
+		g.sounds.SetAmbientLevel(0)
+	} else {
+		g.sounds.SetAmbientLevel(1)
+	}
+}
+
+// starRating: 3 stars at or under par echoes, 2 within two of par, otherwise 1.
+func starRating(pulsesUsed, par int) int {
+	if pulsesUsed <= par {
+		return 3
+	}
+	if pulsesUsed <= par+2 {
+		return 2
+	}
+	return 1
 }
 
 func (g *Game) loadLevel(idx int) {
@@ -127,16 +171,29 @@ func (g *Game) loadLevel(idx int) {
 	g.pulses = nil
 	g.enemies = make([]Enemy, len(lvl.Enemies))
 	for i, es := range lvl.Enemies {
+		r, c := g.nearestFloorCell(es.Y, es.X)
+		hx := float64(c)*tileSize + tileSize/2
+		hy := float64(r)*tileSize + tileSize/2
 		g.enemies[i] = Enemy{
-			X:        float64(es.X)*tileSize + tileSize/2,
-			Y:        float64(es.Y)*tileSize + tileSize/2,
-			State:    StateIdle,
-			Speed:    es.Speed,
-			HearDist: es.HearDist * tileSize,
+			X:          hx,
+			Y:          hy,
+			HomeX:      hx,
+			HomeY:      hy,
+			State:      StateIdle,
+			Speed:      es.Speed,
+			HearDist:   es.HearDist * tileSize,
+			PatrolWait: 60 + i*25,
 		}
 	}
 	g.moveNoiseClock = 0
 	g.stepSoundClock = 0
+	g.particles = nil
+	g.shake = 0
+	g.danger = 0
+	g.heartClock = 0
+	g.beat = 0
+	g.trailClock = 0
+	g.levelTicks = 0
 	g.screen = ScreenPlaying
 }
 
@@ -154,9 +211,11 @@ func (g *Game) emitPulse(x, y, maxRadius float64, isDecoy bool) {
 			}
 		}
 		g.play(g.sounds.decoyWave)
+		g.burst(x, y, 14, 2.6, colAmber, 2.2)
 	} else {
 		g.pulsesUsed++
 		g.play(g.sounds.pulseWave)
+		g.burst(x, y, 10, 2.2, colCyan, 1.8)
 	}
 	g.alertEnemiesAt(x, y, 1.0)
 }
@@ -168,6 +227,7 @@ func (g *Game) alertEnemiesAt(x, y, hearMultiplier float64) {
 		if math.Hypot(e.X-x, e.Y-y) <= e.HearDist*hearMultiplier {
 			if e.State == StateIdle && !playedAlert {
 				g.play(g.sounds.alertWave)
+				g.addShake(3)
 				playedAlert = true
 			}
 			e.State = StateInvestigating
@@ -175,6 +235,8 @@ func (g *Game) alertEnemiesAt(x, y, hearMultiplier float64) {
 			e.TargetY = y
 			e.StuckTicks = 0
 			e.AlertTimer = 50
+			e.Patrolling = false
+			e.PatrolWait = 0
 		}
 	}
 }
@@ -269,13 +331,18 @@ func (g *Game) moveEnemyToward(e *Enemy, goalX, goalY float64) bool {
 }
 
 func (g *Game) Update() error {
+	g.ticks++
 	g.achievements.UpdateToast()
+	g.updateFX()
 	if g.resetConfirmTimer > 0 {
 		g.resetConfirmTimer--
 	}
 
 	if inpututil.IsKeyJustPressed(ebiten.KeyF10) {
-		g.muted = !g.muted
+		g.toggleMute()
+	}
+	if inpututil.IsKeyJustPressed(ebiten.KeyF11) {
+		ebiten.SetFullscreen(!ebiten.IsFullscreen())
 	}
 
 	if g.screen == ScreenMenu {
@@ -292,7 +359,7 @@ func (g *Game) Update() error {
 			g.play(g.sounds.uiWave)
 			switch g.menuIndex {
 			case 0:
-				g.levelSelectIndex = 0
+				g.levelSelectIndex = minInt(g.achievements.MaxUnlockedLevel, len(Levels)-1)
 				g.screen = ScreenLevelSelect
 			case 1:
 				g.screen = ScreenAchievements
@@ -353,10 +420,13 @@ func (g *Game) Update() error {
 			g.screen = ScreenMenu
 		}
 		if inpututil.IsKeyJustPressed(ebiten.KeyM) {
-			g.muted = !g.muted
+			g.toggleMute()
 		}
 		if inpututil.IsKeyJustPressed(ebiten.KeyH) {
 			g.showHints = !g.showHints
+		}
+		if inpututil.IsKeyJustPressed(ebiten.KeyV) {
+			g.shakeOn = !g.shakeOn
 		}
 		if inpututil.IsKeyJustPressed(ebiten.KeyDelete) || inpututil.IsKeyJustPressed(ebiten.KeyBackspace) {
 			if g.resetConfirmTimer > 0 {
@@ -446,6 +516,15 @@ func (g *Game) Update() error {
 			bumped = true
 		}
 
+		g.trailClock++
+		if g.trailClock%5 == 0 {
+			if sprinting {
+				g.burst(g.playerX, g.playerY, 2, 0.9, colDim, 1.6)
+			} else {
+				g.burst(g.playerX, g.playerY, 1, 0.3, colCyan, 1.4)
+			}
+		}
+
 		if sprinting {
 			g.stepSoundClock++
 			if g.stepSoundClock >= 14 {
@@ -467,6 +546,7 @@ func (g *Game) Update() error {
 	} else {
 		g.moveNoiseClock = 0
 		g.stepSoundClock = 0
+		g.trailClock = 0
 	}
 
 	if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
@@ -477,12 +557,43 @@ func (g *Game) Update() error {
 		tx := g.playerX + g.facingX*3*tileSize
 		ty := g.playerY + g.facingY*3*tileSize
 		tx = math.Max(tileSize, math.Min(float64(screenW-tileSize), tx))
-		ty = math.Max(tileSize, math.Min(float64(gridSize*tileSize-tileSize), ty))
+		ty = math.Max(tileSize, math.Min(float64(worldH-tileSize), ty))
 		g.emitPulse(tx, ty, 2.6*tileSize, true)
 	}
 
+	g.levelTicks++
 	g.updateWorld()
 	return nil
+}
+
+// revealMap lights up walls, doors, the key and the exit that a sonar pulse has reached.
+func (g *Game) revealMap(p Pulse) {
+	for r := 0; r < gridSize; r++ {
+		for c := 0; c < gridSize; c++ {
+			if g.grid[r][c] == cellWall || g.grid[r][c] == cellDoor {
+				cx := float64(c*tileSize + tileSize/2)
+				cy := float64(r*tileSize + tileSize/2)
+				if math.Hypot(cx-p.X, cy-p.Y) <= p.Radius {
+					g.wallAlpha[r][c] = math.Max(g.wallAlpha[r][c], p.Alpha)
+				}
+			}
+		}
+	}
+	if !g.hasKey && math.Hypot(g.keyX-p.X, g.keyY-p.Y) <= p.Radius {
+		g.keyAlpha = math.Max(g.keyAlpha, p.Alpha)
+	}
+	if math.Hypot(g.exitX-p.X, g.exitY-p.Y) <= p.Radius {
+		g.exitAlpha = math.Max(g.exitAlpha, p.Alpha)
+	}
+}
+
+// revealEnemies shows every hunter the pulse has reached (sonar and decoy pulses both do this).
+func (g *Game) revealEnemies(p Pulse) {
+	for i := range g.enemies {
+		if math.Hypot(g.enemies[i].X-p.X, g.enemies[i].Y-p.Y) <= p.Radius {
+			g.enemies[i].Alpha = math.Max(g.enemies[i].Alpha, p.Alpha)
+		}
+	}
 }
 
 func (g *Game) updateWorld() {
@@ -502,35 +613,34 @@ func (g *Game) updateWorld() {
 		}
 		p.Radius += step
 		p.Alpha = 1 - p.Radius/p.MaxRadius
-		if p.Alpha > 0 {
-			active = append(active, p)
-			if !p.IsNoise {
-				for r := 0; r < gridSize; r++ {
-					for c := 0; c < gridSize; c++ {
-						if g.grid[r][c] == 1 || g.grid[r][c] == 2 {
-							cx := float64(c*tileSize + tileSize/2)
-							cy := float64(r*tileSize + tileSize/2)
-							if math.Hypot(cx-p.X, cy-p.Y) <= p.Radius {
-								g.wallAlpha[r][c] = math.Max(g.wallAlpha[r][c], p.Alpha)
-							}
-						}
-					}
-				}
-				if !g.hasKey && math.Hypot(g.keyX-p.X, g.keyY-p.Y) <= p.Radius {
-					g.keyAlpha = math.Max(g.keyAlpha, p.Alpha)
-				}
-				if math.Hypot(g.exitX-p.X, g.exitY-p.Y) <= p.Radius {
-					g.exitAlpha = math.Max(g.exitAlpha, p.Alpha)
-				}
-				for i := range g.enemies {
-					if math.Hypot(g.enemies[i].X-p.X, g.enemies[i].Y-p.Y) <= p.Radius {
-						g.enemies[i].Alpha = math.Max(g.enemies[i].Alpha, p.Alpha)
-					}
-				}
-			}
+		if p.Alpha <= 0 {
+			continue
 		}
+		active = append(active, p)
+		if p.IsNoise {
+			continue
+		}
+		// A decoy only lures hunters (and shows them running to it); it does not map the level.
+		if !p.IsDecoy {
+			g.revealMap(p)
+		}
+		g.revealEnemies(p)
 	}
 	g.pulses = active
+
+	// proximity warning: heartbeat + red screen edge, stronger the closer a hunter is
+	target := clamp01(1 - float64(g.hunterSteps())/dangerRangeSteps)
+	g.danger += (target - g.danger) * 0.1
+	if target > 0.05 {
+		g.heartClock--
+		if g.heartClock <= 0 {
+			g.play(g.sounds.heartWave)
+			g.heartClock = int(70 - 48*target)
+			g.beat = 1
+		}
+	} else {
+		g.heartClock = 0
+	}
 
 	for i := range g.enemies {
 		e := &g.enemies[i]
@@ -555,10 +665,11 @@ func (g *Game) updateWorld() {
 					e.StuckTicks = 0
 				}
 			}
+		} else {
+			g.updateIdleEnemy(e)
 		}
 		if math.Hypot(g.playerX-e.X, g.playerY-e.Y) < 18 {
-			g.screen = ScreenGameOver
-			g.play(g.sounds.loseWave)
+			g.killPlayer()
 			return
 		}
 	}
@@ -566,10 +677,11 @@ func (g *Game) updateWorld() {
 	if !g.hasKey && math.Hypot(g.playerX-g.keyX, g.playerY-g.keyY) < 20 {
 		g.hasKey = true
 		g.play(g.sounds.keyWave)
+		g.burst(g.keyX, g.keyY, 28, 3.2, colGold, 2.2)
 		for r := range g.grid {
 			for c := range g.grid[r] {
-				if g.grid[r][c] == 2 {
-					g.grid[r][c] = 0
+				if g.grid[r][c] == cellDoor {
+					g.grid[r][c] = cellWalkable
 				}
 			}
 		}
@@ -580,9 +692,21 @@ func (g *Game) updateWorld() {
 	}
 }
 
+func (g *Game) killPlayer() {
+	g.screen = ScreenGameOver
+	g.play(g.sounds.loseWave)
+	g.burst(g.playerX, g.playerY, 44, 4, colRed, 2.6)
+	g.addShake(16)
+}
+
 func (g *Game) handleLevelWin() {
 	g.screen = ScreenWon
 	g.play(g.sounds.winWave)
+	g.burst(g.exitX, g.exitY, 46, 3.6, colGreen, 2.4)
+
+	lvl := Levels[g.levelIdx]
+	g.lastStars = starRating(g.pulsesUsed, lvl.ParEchoes)
+	g.newBest = g.achievements.SetStars(g.levelIdx, g.lastStars)
 
 	if g.levelIdx+1 > g.achievements.MaxUnlockedLevel && g.levelIdx+1 < len(Levels) {
 		g.achievements.MaxUnlockedLevel = g.levelIdx + 1
@@ -617,111 +741,20 @@ func (g *Game) handleLevelWin() {
 			break
 		}
 	}
+	if g.lastStars == 3 {
+		if g.achievements.Unlock("star_collector") {
+			anyNew = true
+		}
+		g.play(g.sounds.starWave)
+	}
+	if g.achievements.TotalStars() >= 30 {
+		if g.achievements.Unlock("constellation") {
+			anyNew = true
+		}
+	}
 	if anyNew {
 		g.play(g.sounds.achieveWave)
 	}
-}
-
-func drawPanel(screen *ebiten.Image, x, y, w, h float32, fill color.RGBA) {
-	vector.DrawFilledRect(screen, x, y, w, h, fill, false)
-	vector.StrokeRect(screen, x, y, w, h, 2, color.RGBA{35, 170, 230, 220}, false)
-}
-
-func (g *Game) Draw(screen *ebiten.Image) {
-	screen.Fill(color.RGBA{5, 8, 16, 255})
-
-	switch g.screen {
-	case ScreenMenu, ScreenSettings:
-		g.drawMenu(screen)
-		g.drawToast(screen)
-		return
-	case ScreenLevelSelect:
-		g.drawLevelSelect(screen)
-		g.drawToast(screen)
-		return
-	case ScreenAchievements:
-		g.drawAchievements(screen)
-		g.drawToast(screen)
-		return
-	case ScreenHelp:
-		g.drawHelp(screen)
-		g.drawToast(screen)
-		return
-	case ScreenAbout:
-		g.drawAbout(screen)
-		g.drawToast(screen)
-		return
-	}
-
-	for r := 0; r < gridSize; r++ {
-		for c := 0; c < gridSize; c++ {
-			a := g.wallAlpha[r][c]
-			if a <= 0 {
-				continue
-			}
-			alpha := uint8(math.Max(0, math.Min(255, a*255)))
-			x, y := float32(c*tileSize), float32(r*tileSize)
-			if g.grid[r][c] == 1 {
-				vector.DrawFilledRect(screen, x+1, y+1, tileSize-2, tileSize-2, color.RGBA{35, 125, 190, alpha}, false)
-			} else if g.grid[r][c] == 2 {
-				vector.DrawFilledRect(screen, x+1, y+1, tileSize-2, tileSize-2, color.RGBA{225, 155, 30, alpha}, false)
-			}
-		}
-	}
-
-	if !g.hasKey && g.keyAlpha > 0 {
-		vector.DrawFilledCircle(screen, float32(g.keyX), float32(g.keyY), 8, color.RGBA{255, 220, 45, uint8(g.keyAlpha * 255)}, true)
-	}
-
-	if g.exitAlpha > 0 || g.hasKey {
-		a := math.Max(g.exitAlpha, 0.35*boolFloat(g.hasKey))
-		vector.DrawFilledRect(screen, float32(g.exitX-12), float32(g.exitY-12), 24, 24, color.RGBA{40, 225, 125, uint8(a * 255)}, false)
-	}
-
-	for _, e := range g.enemies {
-		if e.Alpha > 0 {
-			vector.DrawFilledCircle(screen, float32(e.X), float32(e.Y), 10, color.RGBA{245, 45, 65, uint8(e.Alpha * 255)}, true)
-		}
-		if e.AlertTimer > 0 {
-			a := uint8(float64(e.AlertTimer) / 50.0 * 180)
-			vector.StrokeCircle(screen, float32(e.X), float32(e.Y), 16, 2, color.RGBA{255, 70, 70, a}, true)
-		}
-	}
-
-	for _, p := range g.pulses {
-		col := color.RGBA{70, 220, 255, uint8(p.Alpha * 200)}
-		if p.IsDecoy {
-			col = color.RGBA{255, 165, 50, uint8(p.Alpha * 200)}
-		} else if p.IsNoise {
-			col = color.RGBA{160, 175, 195, uint8(p.Alpha * 130)}
-		}
-		vector.StrokeCircle(screen, float32(p.X), float32(p.Y), float32(p.Radius), 2, col, true)
-	}
-
-	vector.DrawFilledCircle(screen, float32(g.playerX), float32(g.playerY), 8, color.RGBA{245, 250, 255, 255}, true)
-
-	lvl := Levels[g.levelIdx]
-	if g.showHints && g.pulsesUsed == 0 && lvl.Hint != "" {
-		ebitenutil.DebugPrintAt(screen, "TIP: "+lvl.Hint, 14, 10)
-	}
-
-	hudY := float32(gridSize * tileSize)
-	vector.DrawFilledRect(screen, 0, hudY, screenW, hudHeight, color.RGBA{12, 18, 31, 255}, false)
-	status := "KEY: NO"
-	if g.hasKey {
-		status = "KEY: YES"
-	}
-	ebitenutil.DebugPrintAt(screen,
-		fmt.Sprintf("%s  |  %s  |  DECOYS: %d  |  ECHOES: %d (PAR %d)  |  ACH: %d/%d",
-			lvl.Name, status, g.decoysLeft, g.pulsesUsed, lvl.ParEchoes,
-			g.achievements.UnlockedCount(), len(g.achievements.Items)),
-		12, int(hudY)+10)
-	ebitenutil.DebugPrintAt(screen, "MOVE: WASD/ARROWS   ECHO: SPACE   DECOY: Q   RUN: SHIFT   PAUSE: ESC   RESTART: R", 12, int(hudY)+35)
-
-	if g.screen != ScreenPlaying {
-		g.drawOverlay(screen)
-	}
-	g.drawToast(screen)
 }
 
 func boolFloat(v bool) float64 {
@@ -729,95 +762,6 @@ func boolFloat(v bool) float64 {
 		return 1
 	}
 	return 0
-}
-
-func (g *Game) drawMenu(screen *ebiten.Image) {
-	for i := 0; i < 7; i++ {
-		vector.StrokeCircle(screen, screenW/2, 155, float32(45+i*18), 2, color.RGBA{15, 105, 190, uint8(95 - i*10)}, false)
-	}
-	ebitenutil.DebugPrintAt(screen, "S I G N A L", screenW/2-34, 136)
-	ebitenutil.DebugPrintAt(screen, "E C H O", screenW/2-22, 156)
-	ebitenutil.DebugPrintAt(screen, "HEAR  /  SURVIVE  /  ESCAPE", screenW/2-82, 190)
-
-	if g.screen == ScreenSettings {
-		drawPanel(screen, 95, 240, 470, 270, color.RGBA{8, 16, 30, 245})
-		ebitenutil.DebugPrintAt(screen, "SETTINGS", 295, 262)
-		sndState := "ON"
-		if g.muted {
-			sndState = "OFF"
-		}
-		hintState := "ON"
-		if !g.showHints {
-			hintState = "OFF"
-		}
-		ebitenutil.DebugPrintAt(screen, "Sound Effects: "+sndState+"   (Press M to toggle)", 165, 305)
-		ebitenutil.DebugPrintAt(screen, "Level Tips:    "+hintState+"   (Press H to toggle)", 165, 340)
-		ebitenutil.DebugPrintAt(screen, "F10: Global Mute / Unmute anytime", 165, 375)
-		if g.resetConfirmTimer > 0 {
-			ebitenutil.DebugPrintAt(screen, "PRESS BACKSPACE AGAIN TO CONFIRM RESET!", 165, 415)
-		} else {
-			ebitenutil.DebugPrintAt(screen, "BACKSPACE: Reset Progress & Achievements", 165, 415)
-		}
-		ebitenutil.DebugPrintAt(screen, "ENTER or ESC: Back to Menu", 215, 468)
-		return
-	}
-
-	items := []string{
-		"PLAY / SELECT SECTOR",
-		fmt.Sprintf("ACHIEVEMENTS (%d/%d)", g.achievements.UnlockedCount(), len(g.achievements.Items)),
-		"HELP & CONTROLS",
-		"SETTINGS",
-		"ABOUT",
-		"QUIT",
-	}
-	for i, item := range items {
-		y := 245 + i*48
-		if i == g.menuIndex {
-			drawPanel(screen, 175, float32(y-8), 310, 36, color.RGBA{10, 48, 78, 245})
-		}
-		ebitenutil.DebugPrintAt(screen, item, 245, y+4)
-	}
-	ebitenutil.DebugPrintAt(screen, "UP / DOWN: SELECT     ENTER: CONFIRM", 195, 555)
-}
-
-func (g *Game) drawLevelSelect(screen *ebiten.Image) {
-	drawPanel(screen, 55, 45, screenW-110, screenH-90, color.RGBA{8, 16, 30, 248})
-	ebitenutil.DebugPrintAt(screen,
-		fmt.Sprintf("SELECT SECTOR %d/%d   |   UNLOCKED: %d / %d",
-			g.levelSelectIndex+1, len(Levels), g.achievements.MaxUnlockedLevel+1, len(Levels)),
-		165, 70)
-
-	const visibleRows = 7
-	const rowH = 66
-	const gap = 8
-	startIdx := 0
-	if g.levelSelectIndex >= visibleRows {
-		startIdx = g.levelSelectIndex - visibleRows + 1
-	}
-	if startIdx+visibleRows > len(Levels) {
-		startIdx = maxInt(0, len(Levels)-visibleRows)
-	}
-
-	for row := 0; row < visibleRows && startIdx+row < len(Levels); row++ {
-		i := startIdx + row
-		lvl := Levels[i]
-		y := 105 + row*(rowH+gap)
-		unlocked := i <= g.achievements.MaxUnlockedLevel
-		fill := color.RGBA{12, 20, 34, 220}
-		if i == g.levelSelectIndex {
-			fill = color.RGBA{12, 54, 86, 245}
-		}
-		drawPanel(screen, 80, float32(y), screenW-160, rowH, fill)
-		if unlocked {
-			ebitenutil.DebugPrintAt(screen, fmt.Sprintf("%s   (Enemies: %d | Decoys: %d | Par: %d)",
-				lvl.Name, len(lvl.Enemies), lvl.MaxDecoys, lvl.ParEchoes), 98, y+13)
-			ebitenutil.DebugPrintAt(screen, lvl.Hint, 98, y+37)
-		} else {
-			ebitenutil.DebugPrintAt(screen, fmt.Sprintf("%02d // [LOCKED SECTOR]", i+1), 98, y+13)
-			ebitenutil.DebugPrintAt(screen, "Complete the previous sector to unlock.", 98, y+37)
-		}
-	}
-	ebitenutil.DebugPrintAt(screen, "ENTER: START   PGUP/PGDN: JUMP 7   ESC: BACK", 175, screenH-72)
 }
 
 func minInt(a, b int) int {
@@ -834,111 +778,6 @@ func maxInt(a, b int) int {
 	return b
 }
 
-func (g *Game) drawHelp(screen *ebiten.Image) {
-	drawPanel(screen, 55, 42, screenW-110, screenH-84, color.RGBA{8, 16, 30, 248})
-	ebitenutil.DebugPrintAt(screen, "HELP & FIELD MANUAL", 245, 60)
-
-	lines := []string{
-		"CAMPAIGN: 90 levels on a 15x15 grid.",
-		"GOAL: Find the yellow Key, open the amber gate, reach green Exit.",
-		"",
-		"MECHANICS:",
-		"  - Pulse (SPACE): Reveals walls, key, exit, and enemies",
-		"    briefly, and alerts enemies in hearing range.",
-		"  - Decoy (Q): Emits a sound pulse to attract enemies.",
-		"  - Sprint (SHIFT): Faster movement, emits footstep ripples,",
-		"    and flags the level as sprinted. Walking is silent.",
-		"  - Wall Bump: Hitting a wall softly reveals that tile.",
-		"",
-		"ACHIEVEMENTS (0/7): Independent counter from the 90 levels.",
-		"  - First Escape: Clear any level.",
-		"  - Ghost Runner: Clear a level using 2 pulses or fewer.",
-		"  - Silent Step: Clear a level without sprinting.",
-		"  - Pure Instinct: Clear a level using 0 decoys.",
-		"  - Close Call: Clear a level while an enemy is investigating.",
-		"  - Master Deceiver: Use 5 decoys total across play.",
-		"  - Campaign Clear: Reach beyond the final level.",
-		"",
-		"CONTROLS: WASD/Arrows Move | SHIFT Sprint | SPACE Pulse | Q Decoy | R Retry | ESC/F10",
-	}
-
-	startY := 86
-	stepY := 20
-	for i, line := range lines {
-		ebitenutil.DebugPrintAt(screen, line, 72, startY+i*stepY)
-	}
-	ebitenutil.DebugPrintAt(screen, "PRESS ENTER OR ESC TO RETURN", 230, screenH-64)
-}
-
-func (g *Game) drawAbout(screen *ebiten.Image) {
-	drawPanel(screen, 55, 65, screenW-110, screenH-130, color.RGBA{8, 16, 30, 248})
-	ebitenutil.DebugPrintAt(screen, "ABOUT SIGNAL ECHO", 250, 95)
-
-	lines := []string{
-		"Title:      Signal Echo (" + appVersion + ")",
-		"Genre:      2D Acoustic Stealth Puzzle",
-		"Engine:     Go + Ebitengine v2 (100% Procedural Audio & Art)",
-		"",
-		"Concept:",
-		"  Every pulse of light is also a sound. Master the balance",
-		"  between seeing the maze and remaining undetected in the dark.",
-		"",
-		"Save Data Location:",
-		"  " + g.achievements.savePath,
-	}
-	for i, line := range lines {
-		ebitenutil.DebugPrintAt(screen, line, 85, 150+i*32)
-	}
-	ebitenutil.DebugPrintAt(screen, "PRESS ENTER OR ESC TO RETURN", 230, screenH-92)
-}
-
-func (g *Game) drawAchievements(screen *ebiten.Image) {
-	drawPanel(screen, 55, 45, screenW-110, screenH-90, color.RGBA{8, 16, 30, 248})
-	ebitenutil.DebugPrintAt(screen,
-		fmt.Sprintf("ACHIEVEMENTS  (%d / %d UNLOCKED)   |   TOTAL ESCAPES: %d",
-			g.achievements.UnlockedCount(), len(g.achievements.Items), g.achievements.TotalEscapes),
-		95, 70)
-
-	for i, a := range g.achievements.Items {
-		y := 115 + i*74
-		fill := color.RGBA{12, 20, 34, 220}
-		status := "[LOCKED]"
-		if a.Unlocked {
-			fill = color.RGBA{12, 52, 65, 240}
-			status = "[UNLOCKED]"
-		}
-		drawPanel(screen, 80, float32(y), screenW-160, 58, fill)
-		ebitenutil.DebugPrintAt(screen, fmt.Sprintf("%s  %s", status, a.Title), 98, y+12)
-		ebitenutil.DebugPrintAt(screen, a.Description, 98, y+32)
-	}
-	ebitenutil.DebugPrintAt(screen, "PRESS ENTER OR ESC TO RETURN", 230, screenH-72)
-}
-
-func (g *Game) drawOverlay(screen *ebiten.Image) {
-	drawPanel(screen, 145, 270, 370, 120, color.RGBA{5, 12, 24, 245})
-	title, sub := "PAUSED", "ENTER / ESC: RESUME     M: MAIN MENU"
-	switch g.screen {
-	case ScreenGameOver:
-		title, sub = "SIGNAL LOST", "ENTER: RETRY     ESC: MAIN MENU"
-	case ScreenWon:
-		title, sub = "LEVEL CLEAR", "ENTER: NEXT LEVEL     ESC: MAIN MENU"
-	case ScreenComplete:
-		title, sub = "ALL SIGNALS FOUND", "ENTER: PLAY AGAIN     ESC: MAIN MENU"
-	}
-	ebitenutil.DebugPrintAt(screen, title, 270, 300)
-	ebitenutil.DebugPrintAt(screen, sub, 190, 345)
-}
-
-func (g *Game) drawToast(screen *ebiten.Image) {
-	t := g.achievements.ActiveToast
-	if t == nil {
-		return
-	}
-	drawPanel(screen, 150, 14, 360, 52, color.RGBA{10, 55, 65, 248})
-	ebitenutil.DebugPrintAt(screen, "ACHIEVEMENT UNLOCKED: "+t.Title, 168, 24)
-	ebitenutil.DebugPrintAt(screen, t.Description, 168, 42)
-}
-
 func (g *Game) Layout(_, _ int) (int, int) { return screenW, screenH }
 
 func main() {
@@ -946,6 +785,7 @@ func main() {
 		ebiten.SetWindowIcon([]image.Image{img})
 	}
 	ebiten.SetWindowSize(screenW, screenH)
+	ebiten.SetWindowResizingMode(ebiten.WindowResizingModeEnabled)
 	ebiten.SetWindowTitle("Signal Echo")
 	if err := ebiten.RunGame(NewGame()); err != nil {
 		log.Fatal(err)

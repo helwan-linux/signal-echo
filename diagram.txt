@@ -1,18 +1,13 @@
+signal-echo/
+├── main.go          game state, input, rules (Update)
+├── render.go        all drawing: world, HUD, menus, overlays (Draw)
+├── fx.go            glow sprites, particles, screen shake, text and star helpers
+├── ai.go            hunter patrol / return-to-post, heartbeat distance
+├── pathfinding.go   grid BFS used by hunters
+├── levels.go        the 90 sectors
+├── achievements.go  save file, achievements, star ratings
+├── audio.go         procedural sound effects and ambient drone
+├── assets/          icon.png, icon.ico
+├── linux/           .desktop entry
+├── build.sh / build.bat / install-linux.sh / PKGBUILD
 https://github.com/helwan-linux/signal-echo
-├── 📄 README.md
-├── 📄 Steps.txt
-├── 📄 achievements.go
-├── 📁 assets
-│   ├── 📄 icon.ico
-│   └── 📄 icon.png
-├── 📄 audio.go
-├── 📄 build.bat
-├── 📄 build.sh
-├── 📄 go.mod
-├── 📄 go.sum
-├── 📄 install-linux.sh
-├── 📄 levels.go
-├── 📁 linux
-│   └── 📄 signal-echo.desktop
-├── 📄 main.go
-└── 📄 pathfinding.go
